@@ -19,16 +19,19 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 // Helper functions for reading/writing DB
 function readDB() {
   if (!fs.existsSync(DB_FILE)) {
-    const initialDB = { users: [], categories: {}, products: {} };
+    const initialDB = { users: [], categories: {}, products: {}, deletedCategories: {}, deletedProducts: {} };
     fs.writeFileSync(DB_FILE, JSON.stringify(initialDB, null, 2), 'utf8');
     return initialDB;
   }
   try {
     const data = fs.readFileSync(DB_FILE, 'utf8');
-    return JSON.parse(data);
+    const db = JSON.parse(data);
+    if (!db.deletedCategories) db.deletedCategories = {};
+    if (!db.deletedProducts) db.deletedProducts = {};
+    return db;
   } catch (error) {
     console.error('Error reading database, resetting...', error);
-    return { users: [], categories: {}, products: {} };
+    return { users: [], categories: {}, products: {}, deletedCategories: {}, deletedProducts: {} };
   }
 }
 
@@ -108,7 +111,7 @@ app.get('/api/categories', (req, res) => {
 });
 
 app.post('/api/categories', (req, res) => {
-  const { userId, name, cover } = req.body;
+  const { userId, id, name, cover } = req.body;
   if (!userId || !name) {
     return res.status(400).json({ error: 'userId и name обязательны' });
   }
@@ -117,10 +120,15 @@ app.post('/api/categories', (req, res) => {
   if (!db.categories[userId]) db.categories[userId] = [];
 
   const newCategory = {
-    id: 'cat-' + Date.now(),
+    id: id || ('cat-' + Date.now()),
     name,
     cover: cover || ''
   };
+
+  // Remove from deleted list if present
+  if (db.deletedCategories[userId]) {
+    db.deletedCategories[userId] = db.deletedCategories[userId].filter(cid => cid !== newCategory.id);
+  }
 
   db.categories[userId].push(newCategory);
   writeDB(db);
@@ -135,11 +143,23 @@ app.delete('/api/categories/:id', (req, res) => {
   const db = readDB();
   if (!db.categories[userId]) return res.status(404).json({ error: 'Категории не найдены' });
 
+  // Record deleted category
+  if (!db.deletedCategories[userId]) db.deletedCategories[userId] = [];
+  if (!db.deletedCategories[userId].includes(id)) {
+    db.deletedCategories[userId].push(id);
+  }
+
   // Remove category
   db.categories[userId] = db.categories[userId].filter(cat => cat.id !== id);
 
-  // Remove products associated with this category
+  // Record deleted products and remove products associated with this category
+  if (!db.deletedProducts[userId]) db.deletedProducts[userId] = [];
   if (db.products[userId]) {
+    db.products[userId].forEach(p => {
+      if (p.categoryId === id && !db.deletedProducts[userId].includes(p.id)) {
+        db.deletedProducts[userId].push(p.id);
+      }
+    });
     db.products[userId] = db.products[userId].filter(p => p.categoryId !== id);
   }
 
@@ -163,7 +183,7 @@ app.get('/api/products', (req, res) => {
 });
 
 app.post('/api/products', (req, res) => {
-  const { userId, categoryId, title, article, photo, barcode } = req.body;
+  const { userId, id, categoryId, title, article, photo, barcode } = req.body;
   if (!userId || !categoryId || !title || !article) {
     return res.status(400).json({ error: 'Обязательные поля отсутствуют' });
   }
@@ -172,13 +192,18 @@ app.post('/api/products', (req, res) => {
   if (!db.products[userId]) db.products[userId] = [];
 
   const newProduct = {
-    id: 'prod-' + Date.now(),
+    id: id || ('prod-' + Date.now()),
     categoryId,
     title,
     article,
     photo: photo || '',      // Base64 image
     barcode: barcode || ''   // Base64 PDF or barcode details
   };
+
+  // Remove from deleted list if present
+  if (db.deletedProducts[userId]) {
+    db.deletedProducts[userId] = db.deletedProducts[userId].filter(pid => pid !== newProduct.id);
+  }
 
   db.products[userId].push(newProduct);
   writeDB(db);
@@ -193,56 +218,111 @@ app.delete('/api/products/:id', (req, res) => {
   const db = readDB();
   if (!db.products[userId]) return res.status(404).json({ error: 'Товары не найдены' });
 
+  // Record deleted product
+  if (!db.deletedProducts[userId]) db.deletedProducts[userId] = [];
+  if (!db.deletedProducts[userId].includes(id)) {
+    db.deletedProducts[userId].push(id);
+  }
+
   db.products[userId] = db.products[userId].filter(p => p.id !== id);
   writeDB(db);
   res.json({ success: true, message: 'Товар удален' });
 });
 
 // --- BATCH SYNC ENDPOINT (HYBRID MODE) ---
-// Syncs local data to the cloud when switching from Local-only to Cloud sync
+// Syncs local data to the cloud and handles deletion tombstones for reliable synchronization
 app.post('/api/sync/batch', (req, res) => {
-  const { userId, categories, products } = req.body;
+  const { userId, categories, products, deletedCategoryIds, deletedProductIds } = req.body;
   if (!userId) return res.status(400).json({ error: 'userId обязателен' });
 
   const db = readDB();
-  
-  // Merge categories
-  if (categories && Array.isArray(categories)) {
-    const existingCats = db.categories[userId] || [];
-    const mergedCats = [...existingCats];
-    
-    categories.forEach(localCat => {
-      const matchIndex = mergedCats.findIndex(c => c.id === localCat.id || c.name.toLowerCase() === localCat.name.toLowerCase());
-      if (matchIndex > -1) {
-        // Update cover if local has cover
-        if (localCat.cover && !mergedCats[matchIndex].cover) {
-          mergedCats[matchIndex].cover = localCat.cover;
-        }
-      } else {
-        mergedCats.push(localCat);
+
+  // Initialize deleted collections if they don't exist
+  if (!db.deletedCategories) db.deletedCategories = {};
+  if (!db.deletedProducts) db.deletedProducts = {};
+  if (!db.deletedCategories[userId]) db.deletedCategories[userId] = [];
+  if (!db.deletedProducts[userId]) db.deletedProducts[userId] = [];
+
+  // 1. Record incoming deletions
+  if (deletedCategoryIds && Array.isArray(deletedCategoryIds)) {
+    deletedCategoryIds.forEach(id => {
+      if (!db.deletedCategories[userId].includes(id)) {
+        db.deletedCategories[userId].push(id);
       }
     });
-    db.categories[userId] = mergedCats;
   }
-
-  // Merge products
-  if (products && Array.isArray(products)) {
-    const existingProds = db.products[userId] || [];
-    const mergedProds = [...existingProds];
-
-    products.forEach(localProd => {
-      if (!mergedProds.some(p => p.id === localProd.id || (p.categoryId === localProd.categoryId && p.article === localProd.article))) {
-        mergedProds.push(localProd);
+  if (deletedProductIds && Array.isArray(deletedProductIds)) {
+    deletedProductIds.forEach(id => {
+      if (!db.deletedProducts[userId].includes(id)) {
+        db.deletedProducts[userId].push(id);
       }
     });
-    db.products[userId] = mergedProds;
   }
+
+  const delCats = db.deletedCategories[userId];
+  const delProds = db.deletedProducts[userId];
+
+  // 2. Load and filter server categories
+  let serverCats = db.categories[userId] || [];
+  serverCats = serverCats.filter(c => !delCats.includes(c.id));
+
+  // Filter client categories
+  let clientCats = categories || [];
+  clientCats = clientCats.filter(c => !delCats.includes(c.id));
+
+  // Merge client categories into server categories
+  const mergedCats = [...serverCats];
+  clientCats.forEach(localCat => {
+    const matchIndex = mergedCats.findIndex(c => c.id === localCat.id || c.name.toLowerCase() === localCat.name.toLowerCase());
+    if (matchIndex > -1) {
+      // If local category has a cover but server doesn't, update it
+      if (localCat.cover && !mergedCats[matchIndex].cover) {
+        mergedCats[matchIndex].cover = localCat.cover;
+      }
+    } else {
+      mergedCats.push(localCat);
+    }
+  });
+  db.categories[userId] = mergedCats;
+
+  // 3. Cascade category deletions to products (add product IDs to deleted list)
+  let serverProds = db.products[userId] || [];
+  serverProds.forEach(p => {
+    if (delCats.includes(p.categoryId) && !delProds.includes(p.id)) {
+      delProds.push(p.id);
+    }
+  });
+
+  // Filter server products (remove deleted ones or ones belonging to deleted categories)
+  serverProds = serverProds.filter(p => !delProds.includes(p.id) && !delCats.includes(p.categoryId));
+
+  // Filter client products
+  let clientProds = products || [];
+  clientProds = clientProds.filter(p => !delProds.includes(p.id) && !delCats.includes(p.categoryId));
+
+  // Merge client products into server products
+  const mergedProds = [...serverProds];
+  clientProds.forEach(localProd => {
+    const matchIndex = mergedProds.findIndex(p => p.id === localProd.id || (p.categoryId === localProd.categoryId && p.article === localProd.article));
+    if (matchIndex > -1) {
+      if (localProd.photo && !mergedProds[matchIndex].photo) {
+        mergedProds[matchIndex].photo = localProd.photo;
+      }
+      if (localProd.barcode && !mergedProds[matchIndex].barcode) {
+        mergedProds[matchIndex].barcode = localProd.barcode;
+      }
+    } else {
+      mergedProds.push(localProd);
+    }
+  });
+  db.products[userId] = mergedProds;
 
   writeDB(db);
+
   res.json({
     success: true,
-    categories: db.categories[userId] || [],
-    products: db.products[userId] || []
+    categories: db.categories[userId],
+    products: db.products[userId]
   });
 });
 
